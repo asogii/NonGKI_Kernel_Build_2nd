@@ -1,0 +1,282 @@
+name: 'Apply Patches from Folder and Report Rejects'
+
+inputs:
+  title:
+    description: 'Heading label shown in GitHub Step Summary'
+    required: false
+    default: 'Custom'
+  artifact_name:
+    description: 'Artifact name for uploaded .rej files'
+    required: false
+    default: 'patch_rejected_files'
+  target_dir:
+    description: 'Target directory relative to GITHUB_WORKSPACE'
+    required: false
+    default: 'device_kernel'
+  folder:
+    description: 'Folder inside the patch repository (use "/" for repository root)'
+    required: false
+    default: ''
+  patches_source:
+    description: 'GitHub owner/repo (falls back to env.PATCHES_SOURCE)'
+    required: false
+    default: ''
+  patches_branch:
+    description: 'Branch name (falls back to env.PATCHES_BRANCH)'
+    required: false
+    default: ''
+  fail_on_reject:
+    description: 'Fail the job if any .rej file is produced'
+    required: false
+    default: 'false'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate Folder and Clone Patch Repository
+      shell: bash
+      env:
+        IN_TITLE: ${{ inputs.title }}
+        IN_FOLDER: ${{ inputs.folder }}
+        IN_SOURCE: ${{ inputs.patches_source }}
+        IN_BRANCH: ${{ inputs.patches_branch }}
+      run: |
+        CLEAN_FOLDER="${IN_FOLDER#"${IN_FOLDER%%[![:space:]]*}"}"
+        CLEAN_FOLDER="${CLEAN_FOLDER%"${CLEAN_FOLDER##*[![:space:]]}"}"
+        if [ -z "$CLEAN_FOLDER" ]; then
+          echo "[-] Patch folder for '$IN_TITLE' must be specified (use '/' for repository root)!"
+          exit 1
+        fi
+
+        PATCH_REPO="$RUNNER_TEMP/apply_patches_repo"
+        if [ -d "$PATCH_REPO/.git" ]; then
+          echo "[+] Reusing cached patch repo at $PATCH_REPO."
+          exit 0
+        fi
+
+        SRC="${IN_SOURCE:-$PATCHES_SOURCE}"
+        BRANCH="${IN_BRANCH:-$PATCHES_BRANCH}"
+
+        if [ -z "$SRC" ] || [ -z "$BRANCH" ]; then
+          echo "[-] Please provide valid PATCHES_SOURCE and PATCHES_BRANCH!"
+          exit 1
+        elif [[ "$SRC" == *".git" ]]; then
+          echo "[-] Please do not set a full URL in PATCHES_SOURCE!"
+          exit 1
+        fi
+
+        git clone "https://github.com/${SRC}.git" -b "$BRANCH" "$PATCH_REPO" --depth=1
+
+    - name: Apply Patches and Track Rejects
+      id: apply_patches
+      shell: bash
+      env:
+        IN_TITLE: ${{ inputs.title }}
+        IN_TARGET_DIR: ${{ inputs.target_dir }}
+        IN_FOLDER: ${{ inputs.folder }}
+      run: |
+        PATCH_REPO="$RUNNER_TEMP/apply_patches_repo"
+        TARGET_DIR="$GITHUB_WORKSPACE/$IN_TARGET_DIR"
+        TRACK_DIR="$RUNNER_TEMP/apply_patches_track"
+        STAGE_DIR="$RUNNER_TEMP/apply_patches_stage"
+
+        CLEAN_FOLDER="${IN_FOLDER#"${IN_FOLDER%%[![:space:]]*}"}"
+        CLEAN_FOLDER="${CLEAN_FOLDER%"${CLEAN_FOLDER##*[![:space:]]}"}"
+        if [ -z "$CLEAN_FOLDER" ]; then
+          echo "[-] Patch folder for '$IN_TITLE' must be specified (use '/' for repository root)!"
+          exit 1
+        fi
+
+        REL_FOLDER="$CLEAN_FOLDER"
+        while [[ "$REL_FOLDER" == /* ]]; do REL_FOLDER="${REL_FOLDER#/}"; done
+        while [[ "$REL_FOLDER" == */ ]]; do REL_FOLDER="${REL_FOLDER%/}"; done
+
+        if [ -z "$REL_FOLDER" ] || [ "$REL_FOLDER" = "." ]; then
+          PATCH_DIR="$PATCH_REPO"
+          REL_PREFIX=""
+          DISPLAY_FOLDER="/"
+        else
+          PATCH_DIR="$PATCH_REPO/$REL_FOLDER"
+          REL_PREFIX="$REL_FOLDER/"
+          DISPLAY_FOLDER="$REL_FOLDER"
+        fi
+
+        if [ ! -d "$PATCH_DIR" ]; then
+          echo "[-] Patch directory not found in repo: $DISPLAY_FOLDER"
+          exit 1
+        fi
+
+        if [ ! -d "$TARGET_DIR" ]; then
+          echo "[-] Target directory not found: $TARGET_DIR"
+          exit 1
+        fi
+
+        rm -rf "$TRACK_DIR" "$STAGE_DIR"
+        mkdir -p "$TRACK_DIR" "$STAGE_DIR"
+
+        mapfile -t PATCH_FILES < <(find "$PATCH_DIR" -maxdepth 1 -type f -name "*.patch" -printf '%f\n' | LC_ALL=C sort)
+        if [ "${#PATCH_FILES[@]}" -eq 0 ]; then
+          echo "[!] No .patch files found in '$DISPLAY_FOLDER', skipping."
+          printf '### %s Patch Rejects (0)\n\nNo `.patch` files found in `%s`.\n\n' "$IN_TITLE" "$DISPLAY_FOLDER" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        cd "$TARGET_DIR"
+        find . -type f \( -name "*.rej" -o -name "*.orig" \) -delete
+
+        echo "[+] =================================== "
+        for i in "${!PATCH_FILES[@]}"; do
+          base_name="${PATCH_FILES[$i]}"
+          patch_rel="${REL_PREFIX}${base_name}"
+          patch_src="$PATCH_DIR/$base_name"
+
+          echo "[+] Patching ($IN_TARGET_DIR) -> $patch_rel"
+          patch -p1 < "$patch_src" || true
+
+          mapfile -t CUR_REJS < <(find . -type f -name "*.rej" -print | sort)
+          if [ "${#CUR_REJS[@]}" -gt 0 ]; then
+            slot_dir="$TRACK_DIR/$(printf '%03d' "$i")"
+            mkdir -p "$slot_dir/files"
+            printf '%s\n' "$patch_rel" > "$slot_dir/patch.txt"
+            for f in "${CUR_REJS[@]}"; do
+              rej="${f#./}"
+              echo "[-] Rejected in $patch_rel: $rej"
+              cp --parents "$rej" "$slot_dir/files"
+            done
+            find . -type f \( -name "*.rej" -o -name "*.orig" \) -delete
+          fi
+          echo "[+] =================================== "
+        done
+
+        mapfile -t ALL_TRACKED < <(find "$TRACK_DIR" -path "*/files/*" -type f -name "*.rej" 2>/dev/null | sort)
+        if [ "${#ALL_TRACKED[@]}" -eq 0 ]; then
+          printf '### %s Patch Rejects (0)\n\nNo `.rej` files found (`%s`, %d %s applied).\n\n' \
+            "$IN_TITLE" "$DISPLAY_FOLDER" "${#PATCH_FILES[@]}" "$([ "${#PATCH_FILES[@]}" -eq 1 ] && echo "patch" || echo "patches")" >> "$GITHUB_STEP_SUMMARY"
+          echo "[+] No .rej files found for $IN_TITLE."
+          exit 0
+        fi
+
+        mapfile -t UNIQUE_REJS < <(
+          for p in "${ALL_TRACKED[@]}"; do
+            printf '%s\n' "${p#*/files/}"
+          done | LC_ALL=C sort -u
+        )
+
+        file_count=${#UNIQUE_REJS[@]}
+        echo "=== $IN_TITLE Patch Rejects: ${file_count} files ==="
+        printf '### %s Patch Rejects (%d %s)\n\n' "$IN_TITLE" "$file_count" "$([ "$file_count" -eq 1 ] && echo "file" || echo "files")" >> "$GITHUB_STEP_SUMMARY"
+
+        for rej in "${UNIQUE_REJS[@]}"; do
+          PATCH_NAMES=()
+          REJ_PATHS=()
+
+          for slot_dir in "$TRACK_DIR"/*; do
+            [ -d "$slot_dir" ] || continue
+            candidate="$slot_dir/files/$rej"
+            if [ -f "$candidate" ]; then
+              patch_label=$(<"$slot_dir/patch.txt")
+              PATCH_NAMES+=("$patch_label")
+              REJ_PATHS+=("$candidate")
+
+              mkdir -p "$STAGE_DIR/$(dirname "$rej")"
+              if [ -f "$STAGE_DIR/$rej" ]; then
+                printf '\n' >> "$STAGE_DIR/$rej"
+              fi
+              cat "$candidate" >> "$STAGE_DIR/$rej"
+
+              echo "- $rej ($patch_label)"
+              echo "========== $rej [$patch_label] =========="
+              cat "$candidate"
+            fi
+          done
+
+          AWK_ARGS=()
+          for idx in "${!REJ_PATHS[@]}"; do
+            AWK_ARGS+=("PATCH=${PATCH_NAMES[$idx]}" "${REJ_PATHS[$idx]}")
+          done
+
+          awk -v file="$rej" '
+            function esc(s) {
+              gsub(/&/, "\\&amp;", s)
+              gsub(/</, "\\&lt;", s)
+              gsub(/>/, "\\&gt;", s)
+              return s
+            }
+            function flush_hunk(is_eof) {
+              if (in_hunk) {
+                n++
+                h_patch[n] = cur_patch
+                h_hdr[n] = cur_hdr
+                h_buf[n] = cur_buf
+                in_hunk = 0
+                file_hunks++
+              } else if (is_eof && file_hunks == 0 && pre != "") {
+                n++
+                h_patch[n] = cur_patch
+                h_hdr[n] = "full file"
+                h_buf[n] = pre
+              }
+            }
+            BEGIN {
+              for (i = 1; i < ARGC; i++) {
+                if (ARGV[i] ~ /^PATCH=/) {
+                  p = substr(ARGV[i], 7)
+                  if (i + 1 < ARGC) {
+                    file_patch[ARGV[i + 1]] = p
+                    if (!(p in seen_patch)) {
+                      seen_patch[p] = 1
+                      patch_list = (patch_list == "" ? "<code>" esc(p) "</code>" : patch_list ", <code>" esc(p) "</code>")
+                    }
+                  }
+                  delete ARGV[i]
+                }
+              }
+            }
+            FNR == 1 {
+              flush_hunk(1)
+              cur_patch = file_patch[FILENAME]
+              file_hunks = 0
+              pre = ""
+            }
+            /^@@ / || /^\*{15}$/ {
+              flush_hunk(0)
+              in_hunk = 1
+              cur_hdr = $0
+              cur_buf = $0
+              next
+            }
+            in_hunk {
+              if (cur_hdr == "***************" && /^\*\*\* /) cur_hdr = $0
+              cur_buf = cur_buf "\n" $0
+              next
+            }
+            {
+              pre = (pre == "" ? $0 : pre "\n" $0)
+            }
+            END {
+              flush_hunk(1)
+              printf "<details>\n<summary><code>%s</code> — %s (%d %s)</summary>\n<blockquote>\n\n", esc(file), patch_list, n, (n == 1 ? "reject" : "rejects")
+              for (i = 1; i <= n; i++) {
+                printf "<details>\n<summary>#%d [<code>%s</code>] <code>%s</code></summary>\n\n", i, esc(h_patch[i]), esc(h_hdr[i])
+                printf "````diff\n%s\n````\n\n</details>\n\n", h_buf[i]
+              }
+              printf "</blockquote>\n</details>\n\n"
+            }
+          ' "${AWK_ARGS[@]}" >> "$GITHUB_STEP_SUMMARY"
+        done
+
+        echo "has_rej=true" >> "$GITHUB_OUTPUT"
+
+    - name: Upload Rejected Files
+      if: steps.apply_patches.outputs.has_rej == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact_name }}
+        path: ${{ runner.temp }}/apply_patches_stage
+
+    - name: Fail on Rejects
+      if: steps.apply_patches.outputs.has_rej == 'true' && inputs.fail_on_reject == 'true'
+      shell: bash
+      run: |
+        echo "[-] Stopping build due to rejects in ${{ inputs.title }}."
+        exit 1

@@ -3,13 +3,21 @@ name: 'Patch NoMount for Kernel.'
 runs:
   using: 'composite'
   steps:
-      - name: Patch NoMount
-        if: env.NOMOUNT_ENABLE == 'true'
-        shell: bash
-        run: |
-          cd $GITHUB_WORKSPACE/device_kernel/
-          curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s
+    - name: Patch NoMount
+      if: env.NOMOUNT_ENABLE == 'true'
+      shell: bash
+      run: |
+        cd "$GITHUB_WORKSPACE/device_kernel"
+        curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s
 
-          echo "CONFIG_NOMOUNT=y" >> ./arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}
+        echo "CONFIG_NOMOUNT=y" >> "./arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}"
+        echo "[+] Patched NoMount for your kernel successfully."
 
-          echo "[+] Patched NoMount for your kernel successfully."
+    - name: NoMount Patch Fixed
+      if: env.NOMOUNT_ENABLE == 'true'
+      uses: ./.github/workflows/apply-patches
+      with:
+        title: NoMount Fixed
+        artifact_name: nomount_fixed_patch_rejected_files
+        target_dir: device_kernel/NoMount
+        folder: ${{ env.NOMOUNT_PATCH_FOLDER_FIXED }}
